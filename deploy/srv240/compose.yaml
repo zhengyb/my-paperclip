@@ -1,0 +1,111 @@
+# Paperclip on srv240 (192.168.1.240) — production layout
+#
+#   /srv/paperclip/
+#     compose.yaml        this file
+#     .env                secrets + settings (chmod 600, never commit)
+#     src/                fork source (git archive of a commit)
+#     data/paperclip/     PAPERCLIP_HOME: config, storage, worktrees, secrets master.key
+#     data/postgres/      PostgreSQL 17 data
+#     backups/            output of backup.sh
+#
+# Isolation from other services on this host:
+#   - own compose project name, own networks with fixed, non-default subnets
+#   - PostgreSQL sits on an internal-only network: no published port, no egress
+#   - only the web/API port is published, and only on the LAN address
+#   - CPU / memory / pids limits on both containers, rotated json logs
+
+name: paperclip
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: paperclip-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: paperclip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: paperclip
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    networks:
+      - backend
+    shm_size: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperclip -d paperclip"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    cpus: 4
+    mem_limit: 8g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  server:
+    image: paperclip-local:${PAPERCLIP_IMAGE_TAG:-latest}
+    build:
+      context: ./src
+      dockerfile: Dockerfile
+      args:
+        USER_UID: "1000"
+        USER_GID: "1000"
+        PAPERCLIP_BUILD_COMMIT: ${PAPERCLIP_BUILD_COMMIT:?set PAPERCLIP_BUILD_COMMIT in .env}
+    container_name: paperclip-server
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://paperclip:${POSTGRES_PASSWORD}@db:5432/paperclip
+      HOST: "0.0.0.0"
+      PORT: "3100"
+      SERVE_UI: "true"
+      PAPERCLIP_HOME: /paperclip
+      PAPERCLIP_DEPLOYMENT_MODE: authenticated
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: private
+      PAPERCLIP_PUBLIC_URL: ${PAPERCLIP_PUBLIC_URL:?set PAPERCLIP_PUBLIC_URL in .env}
+      PAPERCLIP_ALLOWED_HOSTNAMES: ${PAPERCLIP_ALLOWED_HOSTNAMES:-}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: ${PAPERCLIP_TOOL_ACTION_SIGNING_SECRET:?set PAPERCLIP_TOOL_ACTION_SIGNING_SECRET in .env}
+      PAPERCLIP_AGENT_JWT_SECRET: ${PAPERCLIP_AGENT_JWT_SECRET:?set PAPERCLIP_AGENT_JWT_SECRET in .env}
+      # Model credentials are optional here: agents run on LAN hosts over SSH
+      # and normally use credentials on those hosts or Paperclip secrets.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - ./data/paperclip:/paperclip
+    ports:
+      # LAN address only — not 0.0.0.0, so other interfaces/bridges are not exposed
+      - "192.168.1.240:3100:3100"
+    networks:
+      - backend
+      - frontend
+    cpus: 8
+    mem_limit: 16g
+    pids_limit: 2048
+    stop_grace_period: 90s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3100/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    logging: *logging
+
+networks:
+  backend:
+    name: paperclip_backend
+    internal: true          # no route out; only db <-> server
+    ipam:
+      config:
+        - subnet: 172.31.240.0/28
+  frontend:
+    name: paperclip_frontend  # egress for the server (npm, git, model APIs, SSH to agent hosts)
+    ipam:
+      config:
+        - subnet: 172.31.240.16/28

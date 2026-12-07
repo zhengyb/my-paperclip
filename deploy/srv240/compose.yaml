@@ -2,16 +2,19 @@
 #
 #   /srv/paperclip/
 #     compose.yaml        this file
+#     Caddyfile           HTTPS proxy config (internal CA)
 #     .env                secrets + settings (chmod 600, never commit)
 #     src/                fork source (git archive of a commit)
 #     data/paperclip/     PAPERCLIP_HOME: config, storage, worktrees, secrets master.key
 #     data/postgres/      PostgreSQL 17 data
+#     data/caddy/         Caddy internal CA + certificates
 #     backups/            output of backup.sh
 #
 # Isolation from other services on this host:
 #   - own compose project name, own networks with fixed, non-default subnets
 #   - PostgreSQL sits on an internal-only network: no published port, no egress
-#   - only the web/API port is published, and only on the LAN address
+#   - only the HTTPS proxy port (3443) is published, and only on the LAN address;
+#     the server itself publishes nothing
 #   - CPU / memory / pids limits on both containers, rotated json logs
 
 name: paperclip
@@ -73,18 +76,21 @@ services:
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: ${PAPERCLIP_TOOL_ACTION_SIGNING_SECRET:?set PAPERCLIP_TOOL_ACTION_SIGNING_SECRET in .env}
       PAPERCLIP_AGENT_JWT_SECRET: ${PAPERCLIP_AGENT_JWT_SECRET:?set PAPERCLIP_AGENT_JWT_SECRET in .env}
+      # Trust X-Forwarded-* only from the Caddy container (fixed address below)
+      TRUST_PROXY: "172.31.240.20"
+      CLAUDE_LOGIN_TRUSTED_PROXIES: "172.31.240.20"
       # Model credentials are optional here: agents run on LAN hosts over SSH
       # and normally use credentials on those hosts or Paperclip secrets.
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - ./data/paperclip:/paperclip
-    ports:
-      # LAN address only — not 0.0.0.0, so other interfaces/bridges are not exposed
-      - "192.168.1.240:3100:3100"
+    # No published port: the board is reached only through the HTTPS proxy
+    # (browsers need a secure context). The proxy is the only trusted hop.
     networks:
-      - backend
-      - frontend
+      backend: {}
+      frontend:
+        ipv4_address: 172.31.240.18   # fixed, so it never takes the proxy's .20
     cpus: 8
     mem_limit: 16g
     pids_limit: 2048
@@ -95,6 +101,28 @@ services:
       timeout: 10s
       retries: 5
       start_period: 180s
+    logging: *logging
+
+  proxy:
+    image: caddy:2.10.2-alpine
+    container_name: paperclip-proxy
+    restart: unless-stopped
+    depends_on:
+      - server
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy:/data          # internal CA (root.crt) and issued certs
+    ports:
+      # LAN address only; 3443 so the host's 443 stays free for other services
+      - "192.168.1.240:3443:3443"
+    networks:
+      frontend:
+        ipv4_address: 172.31.240.20
+    cpus: 1
+    mem_limit: 512m
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
 
 networks:

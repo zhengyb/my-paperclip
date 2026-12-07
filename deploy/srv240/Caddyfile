@@ -1,0 +1,33 @@
+# HTTPS front for Paperclip on srv240.
+# The browser needs a secure context (crypto.randomUUID, clipboard, ...), so the
+# board is served over HTTPS only. Certificates come from Caddy's internal CA;
+# import data/caddy/caddy/pki/authorities/local/root.crt on each client once.
+{
+	auto_https disable_redirects
+	# Clients that connect by IP send no SNI; serve the IP certificate then.
+	default_sni 192.168.1.240
+	skip_install_trust
+	admin off
+	pki {
+		ca local {
+			name "Paperclip srv240 Local CA"
+		}
+	}
+}
+
+https://192.168.1.240:3443, https://srv240:3443 {
+	tls internal
+	encode zstd gzip
+	reverse_proxy server:3100 {
+		# Long-lived SSE / WebSocket streams (live updates, runner connect)
+		flush_interval -1
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+	log {
+		output stdout
+		format console
+	}
+}
